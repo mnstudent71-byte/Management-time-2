@@ -245,7 +245,6 @@ jobs:
           import android.app.TimePickerDialog
           import android.content.Intent
           import android.content.pm.PackageManager
-          import android.icu.util.PersianCalendar
           import android.media.RingtoneManager
           import android.net.Uri
           import android.os.Build
@@ -289,6 +288,9 @@ jobs:
                   override fun run() { updateClock(); handler.postDelayed(this, 1000) }
               }
 
+              private fun pcal(): android.icu.util.Calendar =
+                  android.icu.util.Calendar.getInstance(android.icu.util.ULocale("fa_IR@calendar=persian"))
+
               private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
               private fun tv(size: Float, bold: Boolean = false) = TextView(this).apply {
                   textSize = size; setTextColor(0xFF1D1D1B.toInt())
@@ -316,7 +318,7 @@ jobs:
                           TimePickerDialog(this@MainActivity, { _, h, m -> hh = h; mm = m; showTime() }, hh, mm, true).show()
                       }
                   }
-                  val p0 = PersianCalendar()
+                  val p0 = pcal()
                   sy = p0.get(android.icu.util.Calendar.YEAR); sm = p0.get(android.icu.util.Calendar.MONTH); sd = p0.get(android.icu.util.Calendar.DAY_OF_MONTH)
                   dateBtn = Button(this).apply { setOnClickListener { chooseDate() } }
                   labelEt = EditText(this).apply { hint = "عنوان (اختیاری)"; setSingleLine(true) }
@@ -344,7 +346,7 @@ jobs:
               private fun updateClock() {
                   val n = java.util.Calendar.getInstance()
                   clock.text = Fa.two(n.get(java.util.Calendar.HOUR_OF_DAY)) + ":" + Fa.two(n.get(java.util.Calendar.MINUTE)) + ":" + Fa.two(n.get(java.util.Calendar.SECOND))
-                  val p = PersianCalendar()
+                  val p = pcal()
                   date.text = dows[p.get(android.icu.util.Calendar.DAY_OF_WEEK) - 1] + " " +
                       Fa.nf.format(p.get(android.icu.util.Calendar.DAY_OF_MONTH)) + " " +
                       months[p.get(android.icu.util.Calendar.MONTH)] + " " +
@@ -356,7 +358,7 @@ jobs:
               private fun showDate() { dateBtn.text = "تاریخ: " + Fa.nf.format(sd) + " " + months[sm] + " " + Fa.nf.format(sy) }
 
               private fun gregKey(y: Int, m: Int, d: Int): String? {
-                  val pc = PersianCalendar()
+                  val pc = pcal()
                   pc.clear()
                   pc.set(android.icu.util.Calendar.YEAR, y)
                   pc.set(android.icu.util.Calendar.MONTH, m)
@@ -369,7 +371,7 @@ jobs:
               }
 
               private fun chooseDate() {
-                  val ny = PersianCalendar().get(android.icu.util.Calendar.YEAR)
+                  val ny = pcal().get(android.icu.util.Calendar.YEAR)
                   fun np(min: Int, max: Int, v: Int, names: Array<String>) = NumberPicker(this).apply {
                       minValue = min; maxValue = max; displayedValues = names; value = v; wrapSelectorWheel = false
                   }
@@ -739,7 +741,15 @@ jobs:
 
       - name: Build debug APK
         working-directory: proj
-        run: gradle assembleDebug --no-daemon
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --console=plain 2>&1 | tee build.log
+
+      - name: Show errors
+        if: failure()
+        working-directory: proj
+        run: |
+          grep -E "^e: |error:" build.log | head -15 | while read -r l; do echo "::error::$l"; done
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
