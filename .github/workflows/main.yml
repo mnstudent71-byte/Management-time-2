@@ -1,0 +1,747 @@
+name: Build Android APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Create project files
+        run: |
+          mkdir -p proj
+          cd proj
+          cat > settings.gradle.kts <<'__END_OF_FILE__'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "TimeManager"
+          include(":app")
+          __END_OF_FILE__
+          cat > build.gradle.kts <<'__END_OF_FILE__'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          __END_OF_FILE__
+          cat > gradle.properties <<'__END_OF_FILE__'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          __END_OF_FILE__
+          mkdir -p app
+          cat > app/build.gradle.kts <<'__END_OF_FILE__'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.timemanager"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.timemanager"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes { release { isMinifyEnabled = false } }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          __END_OF_FILE__
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".RingActivity"
+                      android:exported="false"
+                      android:launchMode="singleTop"
+                      android:showWhenLocked="true"
+                      android:turnScreenOn="true"
+                      android:excludeFromRecents="true" />
+
+                  <service
+                      android:name=".RingService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaPlayback" />
+
+                  <receiver android:name=".AlarmReceiver" android:exported="false" />
+
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                          <action android:name="android.intent.action.TIME_SET" />
+                          <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          __END_OF_FILE__
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'__END_OF_FILE__'
+          <resources>
+              <string name="app_name">مدیریت زمان</string>
+          </resources>
+          __END_OF_FILE__
+          mkdir -p app/src/main/java/com/example/timemanager
+          cat > app/src/main/java/com/example/timemanager/Data.kt <<'__END_OF_FILE__'
+          package com.example.timemanager
+
+          import android.app.AlarmManager
+          import android.app.PendingIntent
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.text.NumberFormat
+          import java.util.Calendar
+          import java.util.Locale
+
+          object Fa {
+              val nf: NumberFormat = NumberFormat.getInstance(Locale("fa", "IR")).apply { isGroupingUsed = false }
+              fun two(n: Int) = (if (n < 10) nf.format(0) else "") + nf.format(n)
+          }
+
+          data class Alarm(
+              val id: Int, var hour: Int, var minute: Int, var label: String,
+              var daily: Boolean, var enabled: Boolean, var tone: String,
+              var date: String = "", var jd: String = ""
+          )
+
+          object Store {
+              private fun sp(c: Context) = c.getSharedPreferences("alarms", Context.MODE_PRIVATE)
+
+              fun load(c: Context): MutableList<Alarm> {
+                  val out = mutableListOf<Alarm>()
+                  val arr = JSONArray(sp(c).getString("list", "[]"))
+                  for (i in 0 until arr.length()) {
+                      val o = arr.getJSONObject(i)
+                      out.add(Alarm(o.getInt("id"), o.getInt("h"), o.getInt("m"), o.optString("label"),
+                          o.optBoolean("daily"), o.optBoolean("on", true), o.optString("tone"),
+                          o.optString("date"), o.optString("jd")))
+                  }
+                  return out
+              }
+
+              fun save(c: Context, l: List<Alarm>) {
+                  val arr = JSONArray()
+                  l.forEach {
+                      arr.put(JSONObject().put("id", it.id).put("h", it.hour).put("m", it.minute)
+                          .put("label", it.label).put("daily", it.daily).put("on", it.enabled).put("tone", it.tone).put("date", it.date).put("jd", it.jd))
+                  }
+                  sp(c).edit().putString("list", arr.toString()).apply()
+              }
+
+              fun nextId(c: Context): Int {
+                  val n = sp(c).getInt("nid", 1)
+                  sp(c).edit().putInt("nid", n + 1).apply()
+                  return n
+              }
+
+              fun flag(c: Context, k: String) = sp(c).getBoolean(k, false)
+              fun setFlag(c: Context, k: String) = sp(c).edit().putBoolean(k, true).apply()
+          }
+
+          object Scheduler {
+              private fun pi(c: Context, id: Int) = PendingIntent.getBroadcast(
+                  c, id, Intent(c, AlarmReceiver::class.java).putExtra("id", id),
+                  PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+              )
+
+              fun nextTime(a: Alarm): Long {
+                  if (!a.daily && a.date.isNotEmpty()) {
+                      val p = a.date.split("-").map { it.toInt() }
+                      return Calendar.getInstance().apply {
+                          set(p[0], p[1] - 1, p[2], a.hour, a.minute, 0); set(Calendar.MILLISECOND, 0)
+                      }.timeInMillis
+                  }
+                  val cal = Calendar.getInstance().apply {
+                      set(Calendar.HOUR_OF_DAY, a.hour); set(Calendar.MINUTE, a.minute)
+                      set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                  }
+                  if (cal.timeInMillis <= System.currentTimeMillis()) cal.add(Calendar.DAY_OF_YEAR, 1)
+                  return cal.timeInMillis
+              }
+
+              fun schedule(c: Context, a: Alarm) {
+                  if (!a.enabled) return
+                  if (!a.daily && a.date.isNotEmpty() && nextTime(a) <= System.currentTimeMillis()) return
+                  val am = c.getSystemService(AlarmManager::class.java)
+                  val show = PendingIntent.getActivity(c, 0, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                  // setAlarmClock: exact, works in Doze, and needs no special permission.
+                  am.setAlarmClock(AlarmManager.AlarmClockInfo(nextTime(a), show), pi(c, a.id))
+              }
+
+              fun cancel(c: Context, a: Alarm) = c.getSystemService(AlarmManager::class.java).cancel(pi(c, a.id))
+
+              fun rescheduleAll(c: Context) = Store.load(c).forEach { schedule(c, it) }
+          }
+
+          class AlarmReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  val id = i.getIntExtra("id", -1)
+                  val list = Store.load(c)
+                  val a = list.find { it.id == id } ?: return
+                  if (!a.enabled) return
+                  if (a.daily) Scheduler.schedule(c, a) else { a.enabled = false; Store.save(c, list) }
+                  c.startForegroundService(Intent(c, RingService::class.java).putExtra("id", id))
+              }
+          }
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) = Scheduler.rescheduleAll(c)
+          }
+          __END_OF_FILE__
+          mkdir -p app/src/main/java/com/example/timemanager
+          cat > app/src/main/java/com/example/timemanager/MainActivity.kt <<'__END_OF_FILE__'
+          package com.example.timemanager
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.app.NotificationManager
+          import android.app.TimePickerDialog
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.icu.util.PersianCalendar
+          import android.media.RingtoneManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.OpenableColumns
+          import android.provider.Settings
+          import android.graphics.Typeface
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.NumberPicker
+          import android.widget.ScrollView
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              private val months = arrayOf("فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند")
+              private val dows = arrayOf("یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه")
+              private var hh = 7
+              private var mm = 0
+              private var tone = ""
+              private lateinit var clock: TextView
+              private lateinit var date: TextView
+              private lateinit var timeBtn: Button
+              private lateinit var dateBtn: Button
+              private var sy = 0
+              private var sm = 0
+              private var sd = 1
+              private lateinit var toneBtn: Button
+              private lateinit var labelEt: EditText
+              private lateinit var dailyCb: CheckBox
+              private lateinit var listBox: LinearLayout
+              private val handler = Handler(Looper.getMainLooper())
+              private val tick = object : Runnable {
+                  override fun run() { updateClock(); handler.postDelayed(this, 1000) }
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun tv(size: Float, bold: Boolean = false) = TextView(this).apply {
+                  textSize = size; setTextColor(0xFF1D1D1B.toInt())
+                  if (bold) setTypeface(typeface, Typeface.BOLD)
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(28), dp(16), dp(32))
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                  }
+                  setContentView(ScrollView(this).apply {
+                      addView(col); setBackgroundColor(0xFFF6F5F1.toInt()); layoutDirection = View.LAYOUT_DIRECTION_RTL
+                  })
+
+                  date = tv(15f); clock = tv(40f, true)
+                  col.addView(tv(22f, true).apply { text = "مدیریت زمان" })
+                  col.addView(date); col.addView(clock)
+                  col.addView(tv(17f, true).apply { text = "زنگ جدید"; setPadding(0, dp(20), 0, dp(6)) })
+
+                  timeBtn = Button(this).apply {
+                      setOnClickListener {
+                          TimePickerDialog(this@MainActivity, { _, h, m -> hh = h; mm = m; showTime() }, hh, mm, true).show()
+                      }
+                  }
+                  val p0 = PersianCalendar()
+                  sy = p0.get(android.icu.util.Calendar.YEAR); sm = p0.get(android.icu.util.Calendar.MONTH); sd = p0.get(android.icu.util.Calendar.DAY_OF_MONTH)
+                  dateBtn = Button(this).apply { setOnClickListener { chooseDate() } }
+                  labelEt = EditText(this).apply { hint = "عنوان (اختیاری)"; setSingleLine(true) }
+                  dailyCb = CheckBox(this).apply {
+                      text = "هر روز تکرار شود"
+                      setOnCheckedChangeListener { _, c -> dateBtn.visibility = if (c) View.GONE else View.VISIBLE }
+                  }
+                  toneBtn = Button(this).apply { setOnClickListener { chooseTone() } }
+                  val fileBtn = Button(this).apply { text = "انتخاب فایل صوتی از پوشه‌های گوشی"; setOnClickListener { pickFile() } }
+                  val pathBtn = Button(this).apply { text = "وارد کردن مسیر فایل صوتی"; setOnClickListener { askPath() } }
+                  val add = Button(this).apply { text = "افزودن زنگ"; setOnClickListener { addAlarm() } }
+                  listOf(timeBtn, dateBtn, labelEt, dailyCb, toneBtn, fileBtn, pathBtn, add).forEach { col.addView(it) }
+                  showTime(); showDate(); showTone()
+
+                  col.addView(tv(17f, true).apply { text = "زنگ‌های من"; setPadding(0, dp(24), 0, dp(6)) })
+                  listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  col.addView(listBox)
+
+                  askPermissions()
+              }
+
+              override fun onResume() { super.onResume(); handler.post(tick); refresh() }
+              override fun onPause() { handler.removeCallbacks(tick); super.onPause() }
+
+              private fun updateClock() {
+                  val n = java.util.Calendar.getInstance()
+                  clock.text = Fa.two(n.get(java.util.Calendar.HOUR_OF_DAY)) + ":" + Fa.two(n.get(java.util.Calendar.MINUTE)) + ":" + Fa.two(n.get(java.util.Calendar.SECOND))
+                  val p = PersianCalendar()
+                  date.text = dows[p.get(android.icu.util.Calendar.DAY_OF_WEEK) - 1] + " " +
+                      Fa.nf.format(p.get(android.icu.util.Calendar.DAY_OF_MONTH)) + " " +
+                      months[p.get(android.icu.util.Calendar.MONTH)] + " " +
+                      Fa.nf.format(p.get(android.icu.util.Calendar.YEAR))
+              }
+
+              private fun showTime() { timeBtn.text = "ساعت: " + Fa.two(hh) + ":" + Fa.two(mm) }
+              private fun showTone() { toneBtn.text = "آهنگ زنگ: " + toneName(tone) }
+              private fun showDate() { dateBtn.text = "تاریخ: " + Fa.nf.format(sd) + " " + months[sm] + " " + Fa.nf.format(sy) }
+
+              private fun gregKey(y: Int, m: Int, d: Int): String? {
+                  val pc = PersianCalendar()
+                  pc.clear()
+                  pc.set(android.icu.util.Calendar.YEAR, y)
+                  pc.set(android.icu.util.Calendar.MONTH, m)
+                  pc.set(android.icu.util.Calendar.DAY_OF_MONTH, d)
+                  pc.set(android.icu.util.Calendar.HOUR_OF_DAY, 12)
+                  if (pc.get(android.icu.util.Calendar.YEAR) != y || pc.get(android.icu.util.Calendar.MONTH) != m ||
+                      pc.get(android.icu.util.Calendar.DAY_OF_MONTH) != d) return null
+                  val g = java.util.Calendar.getInstance().apply { timeInMillis = pc.timeInMillis }
+                  return "${g.get(java.util.Calendar.YEAR)}-${g.get(java.util.Calendar.MONTH) + 1}-${g.get(java.util.Calendar.DAY_OF_MONTH)}"
+              }
+
+              private fun chooseDate() {
+                  val ny = PersianCalendar().get(android.icu.util.Calendar.YEAR)
+                  fun np(min: Int, max: Int, v: Int, names: Array<String>) = NumberPicker(this).apply {
+                      minValue = min; maxValue = max; displayedValues = names; value = v; wrapSelectorWheel = false
+                  }
+                  val y = np(ny, ny + 3, sy.coerceIn(ny, ny + 3), Array(4) { Fa.nf.format(ny + it) })
+                  val m = np(0, 11, sm, months)
+                  val d = np(1, 31, sd, Array(31) { Fa.nf.format(it + 1) })
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL; setPadding(0, dp(16), 0, 0)
+                      addView(d); addView(m); addView(y)
+                  }
+                  AlertDialog.Builder(this).setTitle("تاریخ زنگ").setView(box)
+                      .setPositiveButton("تأیید") { _, _ ->
+                          if (gregKey(y.value, m.value, d.value) == null) Toast.makeText(this, "تاریخ نامعتبر است", Toast.LENGTH_SHORT).show()
+                          else { sy = y.value; sm = m.value; sd = d.value; showDate() }
+                      }.setNegativeButton("لغو", null).show()
+              }
+
+              private fun toneName(s: String): String {
+                  if (s.isEmpty()) return "پیش‌فرض سیستم"
+                  return try {
+                      val u = Uri.parse(s)
+                      var name: String? = null
+                      if (u.scheme == "file") {
+                          name = java.io.File(u.path ?: "").name
+                      } else if (u.authority == "media" || u.authority == "settings") {
+                          name = RingtoneManager.getRingtone(this, u)?.getTitle(this)
+                      } else {
+                          contentResolver.query(u, null, null, null, null)?.use { c ->
+                              if (c.moveToFirst()) {
+                                  val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                  if (i >= 0) name = c.getString(i)
+                              }
+                          }
+                      }
+                      name ?: "آهنگ انتخابی"
+                  } catch (e: Exception) { "آهنگ انتخابی" }
+              }
+
+              private fun askPath() {
+                  val et = EditText(this).apply {
+                      hint = "/storage/emulated/0/Music/song.mp3"; setSingleLine(true)
+                      setText("/storage/emulated/0/"); setSelection(text.length)
+                      layoutDirection = View.LAYOUT_DIRECTION_LTR; textDirection = View.TEXT_DIRECTION_LTR
+                  }
+                  AlertDialog.Builder(this).setTitle("مسیر فایل صوتی")
+                      .setMessage("مسیر کامل فایل را وارد کنید (mp3، m4a، wav، ogg، flac، aac، amr، opus و …)")
+                      .setView(et)
+                      .setPositiveButton("تأیید") { _, _ ->
+                          val f = java.io.File(et.text.toString().trim())
+                          if (f.isFile && f.canRead()) { tone = Uri.fromFile(f).toString(); showTone() }
+                          else Toast.makeText(this, "فایل پیدا نشد یا اجازهٔ خواندن ندارد", Toast.LENGTH_LONG).show()
+                      }.setNegativeButton("لغو", null).show()
+              }
+
+              private fun pickFile() {
+                  startActivityForResult(
+                      Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                          .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("audio/*", "application/ogg", "application/x-flac", "video/3gpp", "video/mp4"))
+                          .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION), 2)
+              }
+
+              private fun chooseTone() {
+                  AlertDialog.Builder(this).setTitle("آهنگ زنگ")
+                      .setItems(arrayOf("آهنگ‌های سیستم", "انتخاب فایل از گوشی", "وارد کردن مسیر فایل", "پیش‌فرض سیستم")) { _, w ->
+                          when (w) {
+                              0 -> {
+                                  val i = Intent(RingtoneManager.ACTION_RINGTONE_PICKER)
+                                      .putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALL)
+                                      .putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true)
+                                      .putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false)
+                                  if (tone.isNotEmpty()) i.putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, Uri.parse(tone))
+                                  startActivityForResult(i, 1)
+                              }
+                              1 -> pickFile()
+                              2 -> askPath()
+                              else -> { tone = ""; showTone() }
+                          }
+                      }.show()
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+                  super.onActivityResult(req, res, data)
+                  if (res != RESULT_OK || data == null) return
+                  if (req == 1) {
+                      val u: Uri? = data.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+                      tone = u?.toString() ?: ""
+                  } else if (req == 2) {
+                      val u = data.data ?: return
+                      try { contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) {}
+                      tone = u.toString()
+                  }
+                  showTone()
+              }
+
+              private fun addAlarm() {
+                  var dateKey = ""
+                  var jd = ""
+                  if (!dailyCb.isChecked) {
+                      val k = gregKey(sy, sm, sd)
+                      if (k == null) { Toast.makeText(this, "تاریخ نامعتبر است", Toast.LENGTH_SHORT).show(); return }
+                      val p = k.split("-").map { it.toInt() }
+                      val c = java.util.Calendar.getInstance().apply { set(p[0], p[1] - 1, p[2], hh, mm, 0) }
+                      if (c.timeInMillis <= System.currentTimeMillis()) {
+                          Toast.makeText(this, "این زمان گذشته است؛ تاریخ یا ساعت دیگری انتخاب کنید", Toast.LENGTH_LONG).show(); return
+                      }
+                      dateKey = k
+                      jd = Fa.nf.format(sd) + " " + months[sm] + " " + Fa.nf.format(sy)
+                  }
+                  val list = Store.load(this)
+                  val a = Alarm(Store.nextId(this), hh, mm, labelEt.text.toString().trim(), dailyCb.isChecked, true, tone, dateKey, jd)
+                  list.add(a); Store.save(this, list); Scheduler.schedule(this, a)
+                  labelEt.setText("")
+                  val mins = ((Scheduler.nextTime(a) - System.currentTimeMillis()) / 60000).toInt() + 1
+                  Toast.makeText(this, "زنگ بعد از " + Fa.nf.format(mins / 1440) + " روز و " + Fa.nf.format(mins % 1440 / 60) + " ساعت و " + Fa.nf.format(mins % 60) + " دقیقه به صدا درمی‌آید", Toast.LENGTH_LONG).show()
+                  refresh()
+              }
+
+              private fun refresh() {
+                  listBox.removeAllViews()
+                  val l = Store.load(this).sortedBy { it.hour * 60 + it.minute }
+                  if (l.isEmpty()) listBox.addView(tv(14f).apply { text = "زنگی تنظیم نشده" })
+                  for (a in l) {
+                      val row = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                          setPadding(0, dp(8), 0, dp(8))
+                      }
+                      row.addView(tv(28f, true).apply { text = Fa.two(a.hour) + ":" + Fa.two(a.minute) })
+                      val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, dp(12), 0) }
+                      info.addView(tv(15f).apply { text = a.label.ifEmpty { "زنگ" } })
+                      info.addView(tv(12f).apply { text = (if (a.daily) "هر روز" else a.jd.ifEmpty { "یک‌بار" }) + " · " + toneName(a.tone) })
+                      row.addView(info, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                      row.addView(Switch(this).apply {
+                          isChecked = a.enabled
+                          setOnCheckedChangeListener { _, on ->
+                              val all = Store.load(this@MainActivity)
+                              val x = all.find { it.id == a.id } ?: return@setOnCheckedChangeListener
+                              x.enabled = on; Store.save(this@MainActivity, all)
+                              if (on) Scheduler.schedule(this@MainActivity, x) else Scheduler.cancel(this@MainActivity, x)
+                          }
+                      })
+                      row.addView(Button(this).apply {
+                          text = "✕"
+                          setOnClickListener {
+                              val all = Store.load(this@MainActivity)
+                              all.find { it.id == a.id }?.let { Scheduler.cancel(this@MainActivity, it) }
+                              all.removeAll { it.id == a.id }; Store.save(this@MainActivity, all); refresh()
+                          }
+                      })
+                      listBox.addView(row)
+                  }
+              }
+
+              private fun askPermissions() {
+                  val need = mutableListOf<String>()
+                  fun chk(p: String) { if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) need.add(p) }
+                  if (Build.VERSION.SDK_INT >= 33) { chk(Manifest.permission.POST_NOTIFICATIONS); chk(Manifest.permission.READ_MEDIA_AUDIO) }
+                  else chk(Manifest.permission.READ_EXTERNAL_STORAGE)
+                  if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), 10) else askFullScreen()
+              }
+
+              override fun onRequestPermissionsResult(r: Int, p: Array<out String>, g: IntArray) {
+                  super.onRequestPermissionsResult(r, p, g); askFullScreen()
+              }
+
+              private fun askFullScreen() {
+                  if (Build.VERSION.SDK_INT < 34) return
+                  val nm = getSystemService(NotificationManager::class.java)
+                  if (nm.canUseFullScreenIntent() || Store.flag(this, "fsi")) return
+                  Store.setFlag(this, "fsi")
+                  AlertDialog.Builder(this).setTitle("روشن شدن صفحه هنگام زنگ")
+                      .setMessage("برای اینکه هنگام قفل بودن گوشی صفحه روشن شود، اجازهٔ «اعلان تمام‌صفحه» را فعال کنید.")
+                      .setPositiveButton("باز کردن تنظیمات") { _, _ ->
+                          startActivity(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:$packageName")))
+                      }.setNegativeButton("بعداً", null).show()
+              }
+          }
+          __END_OF_FILE__
+          mkdir -p app/src/main/java/com/example/timemanager
+          cat > app/src/main/java/com/example/timemanager/RingActivity.kt <<'__END_OF_FILE__'
+          package com.example.timemanager
+
+          import android.app.Activity
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class RingActivity : Activity() {
+              private val stopped = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context?, i: Intent?) { finish() }
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  if (Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(true); setTurnScreenOn(true) }
+                  else window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+                  val a = Store.load(this).find { it.id == intent.getIntExtra("id", -1) }
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setBackgroundColor(0xFF0F766E.toInt())
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(48, 48, 48, 48)
+                  }
+                  col.addView(TextView(this).apply {
+                      text = a?.let { Fa.two(it.hour) + ":" + Fa.two(it.minute) } ?: "زنگ"
+                      textSize = 72f; setTypeface(typeface, Typeface.BOLD); setTextColor(Color.WHITE); gravity = Gravity.CENTER
+                  })
+                  col.addView(TextView(this).apply {
+                      text = a?.label?.takeIf { it.isNotEmpty() } ?: "زنگ هشدار"
+                      textSize = 24f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+                  })
+                  col.addView(Button(this).apply {
+                      text = "خاموش کردن"; textSize = 26f
+                      setPadding(96, 48, 96, 48)
+                      setOnClickListener {
+                          startService(Intent(this@RingActivity, RingService::class.java).setAction("STOP"))
+                          finish()
+                      }
+                  }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = 120 })
+                  setContentView(col)
+
+                  val f = IntentFilter(RingService.STOPPED)
+                  if (Build.VERSION.SDK_INT >= 33) registerReceiver(stopped, f, Context.RECEIVER_NOT_EXPORTED)
+                  else registerReceiver(stopped, f)
+              }
+
+              override fun onDestroy() {
+                  try { unregisterReceiver(stopped) } catch (e: Exception) {}
+                  super.onDestroy()
+              }
+          }
+          __END_OF_FILE__
+          mkdir -p app/src/main/java/com/example/timemanager
+          cat > app/src/main/java/com/example/timemanager/RingService.kt <<'__END_OF_FILE__'
+          package com.example.timemanager
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.media.AudioAttributes
+          import android.media.AudioManager
+          import android.media.MediaPlayer
+          import android.media.RingtoneManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.PowerManager
+          import android.os.VibrationEffect
+          import android.os.Vibrator
+          import android.os.VibratorManager
+
+          class RingService : Service() {
+              companion object {
+                  const val CH = "alarm_ring"
+                  const val STOPPED = "com.example.timemanager.STOPPED"
+              }
+
+              private var mp: MediaPlayer? = null
+              private var vib: Vibrator? = null
+              private var wl: PowerManager.WakeLock? = null
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(i: Intent?, f: Int, s: Int): Int {
+                  if (i?.action == "STOP") { finishRinging(); return START_NOT_STICKY }
+                  val id = i?.getIntExtra("id", -1) ?: -1
+                  val a = Store.load(this).find { it.id == id }
+
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CH, "زنگ هشدار", NotificationManager.IMPORTANCE_HIGH).apply {
+                          setSound(null, null); enableVibration(false)
+                          lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                      })
+                  val full = PendingIntent.getActivity(
+                      this, id, Intent(this, RingActivity::class.java).putExtra("id", id)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                  val stop = PendingIntent.getService(
+                      this, 1, Intent(this, RingService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
+                  @Suppress("DEPRECATION")
+                  val n = Notification.Builder(this, CH)
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                      .setContentTitle(a?.label?.takeIf { it.isNotEmpty() } ?: "زنگ هشدار")
+                      .setContentText("برای خاموش کردن بزنید")
+                      .setCategory(Notification.CATEGORY_ALARM)
+                      .setOngoing(true)
+                      .setFullScreenIntent(full, true)
+                      .setContentIntent(full)
+                      .addAction(Notification.Action.Builder(0, "خاموش", stop).build())
+                      .build()
+                  startForeground(1, n)
+
+                  cleanup()
+                  val pm = getSystemService(PowerManager::class.java)
+                  wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "timemanager:ring").apply { acquire(30 * 60 * 1000L) }
+
+                  val am = getSystemService(AudioManager::class.java)
+                  val max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+                  if (am.getStreamVolume(AudioManager.STREAM_ALARM) == 0) am.setStreamVolume(AudioManager.STREAM_ALARM, (max * 0.6).toInt(), 0)
+
+                  val chosen = a?.tone?.takeIf { it.isNotEmpty() }?.let { Uri.parse(it) }
+                  if (chosen == null || !play(chosen)) {
+                      play(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                          ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))
+                  }
+
+                  vib = if (Build.VERSION.SDK_INT >= 31) getSystemService(VibratorManager::class.java).defaultVibrator
+                  else getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                  @Suppress("DEPRECATION")
+                  vib?.vibrate(
+                      VibrationEffect.createWaveform(longArrayOf(0, 700, 400), 0),
+                      AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build())
+                  return START_NOT_STICKY
+              }
+
+              private fun play(uri: Uri): Boolean = try {
+                  mp = MediaPlayer().apply {
+                      setAudioAttributes(AudioAttributes.Builder()
+                          .setUsage(AudioAttributes.USAGE_ALARM)
+                          .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                      setDataSource(this@RingService, uri)
+                      isLooping = true
+                      prepare(); start()
+                  }
+                  true
+              } catch (e: Exception) { mp?.release(); mp = null; false }
+
+              private fun cleanup() {
+                  try { mp?.stop() } catch (e: Exception) {}
+                  mp?.release(); mp = null
+                  vib?.cancel(); vib = null
+                  if (wl?.isHeld == true) wl?.release()
+                  wl = null
+              }
+
+              private fun finishRinging() {
+                  cleanup()
+                  stopForeground(STOP_FOREGROUND_REMOVE)
+                  sendBroadcast(Intent(STOPPED).setPackage(packageName))
+                  stopSelf()
+              }
+
+              override fun onDestroy() { cleanup(); super.onDestroy() }
+          }
+          __END_OF_FILE__
+
+      - name: Build debug APK
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: TimeManager-APK
+          path: proj/app/build/outputs/apk/debug/app-debug.apk
