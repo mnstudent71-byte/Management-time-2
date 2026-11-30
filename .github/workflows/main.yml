@@ -70,6 +70,8 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
               <uses-permission android:name="android.permission.WAKE_LOCK" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
@@ -211,7 +213,12 @@ jobs:
                   val am = c.getSystemService(AlarmManager::class.java)
                   val show = PendingIntent.getActivity(c, 0, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
                   // setAlarmClock: exact, works in Doze, and needs no special permission.
-                  am.setAlarmClock(AlarmManager.AlarmClockInfo(nextTime(a), show), pi(c, a.id))
+                  try {
+                      am.setAlarmClock(AlarmManager.AlarmClockInfo(nextTime(a), show), pi(c, a.id))
+                  } catch (e: SecurityException) {
+                      // Exact-alarm permission not granted yet: fall back so the app never crashes.
+                      try { am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, nextTime(a), pi(c, a.id)) } catch (e2: Exception) {}
+                  }
               }
 
               fun cancel(c: Context, a: Alarm) = c.getSystemService(AlarmManager::class.java).cancel(pi(c, a.id))
@@ -538,7 +545,21 @@ jobs:
                   super.onRequestPermissionsResult(r, p, g); askFullScreen()
               }
 
+              private fun askExact(): Boolean {
+                  if (Build.VERSION.SDK_INT < 31) return false
+                  val am = getSystemService(android.app.AlarmManager::class.java)
+                  if (am.canScheduleExactAlarms() || Store.flag(this, "exact")) return false
+                  Store.setFlag(this, "exact")
+                  AlertDialog.Builder(this).setTitle("دقیق بودن زمان زنگ")
+                      .setMessage("برای اینکه زنگ دقیقاً سر وقت به صدا دربیاید، اجازهٔ «زنگ و یادآور» را برای این برنامه روشن کنید.")
+                      .setPositiveButton("باز کردن تنظیمات") { _, _ ->
+                          startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")))
+                      }.setNegativeButton("بعداً", null).show()
+                  return true
+              }
+
               private fun askFullScreen() {
+                  if (askExact()) return
                   if (Build.VERSION.SDK_INT < 34) return
                   val nm = getSystemService(NotificationManager::class.java)
                   if (nm.canUseFullScreenIntent() || Store.flag(this, "fsi")) return
